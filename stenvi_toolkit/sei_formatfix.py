@@ -86,8 +86,16 @@ def spectrum_line(card, n, lo, hi):
     return f"{card:<9}{n:>6}{f(lo):>10}{f(hi):>10}     {SPECTRUM[card]}"
 
 
-def interval_line(card, n, lo, hi):
-    return f"{card:<7}{n:>8}{fe(lo, 3):>15}{fe(hi, 3):>15}"
+def border_digits(lo, hi, max_digits=7):
+    """3 (classic layout) if both borders are exact with 3 significant digits, else
+    max_digits, so that borders such as -177.5 or 0.1582E-03 are not truncated."""
+    exact = all(x == 0 or abs(float(fe(x, 3)) - x) <= 1e-12 * abs(x) for x in (lo, hi))
+    return 3 if exact else max_digits
+
+
+def interval_line(card, n, lo, hi, digits=3):
+    """DIST* interval card; digits > 3 keeps edges such as -177.5 or 3.162E-06 exact."""
+    return f"{card:<7}{n:>8}{fe(lo, digits):>15}{fe(hi, digits):>15}"
 
 
 def distset_line(idx, flux):
@@ -112,7 +120,8 @@ def normalize_line(line, prev=""):
     if key == "DISTSET":
         return distset_line([int(t) for t in tok[1:7]], float(tok[7]))
     if key in DISTS:
-        return interval_line(key, int(tok[1]), float(tok[2]), float(tok[3]))
+        lo, hi = float(tok[2]), float(tok[3])
+        return interval_line(key, int(tok[1]), lo, hi, border_digits(lo, hi))
     if key in SPECTRUM:
         return spectrum_line(key, int(tok[1]), float(tok[2]), float(tok[3]))
     if key in ORBIT:

@@ -1,0 +1,512 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,breaklines=true}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\uv}{\hat{\boldsymbol u}}
+\title{STENVI-toolkit: how the functions work}
+\author{Implementation notes for \code{stenvi\_toolkit}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\section{Scope and sources}
+This document explains how each new module of \code{stenvi\_toolkit} works: the
+mathematics, the numerical choices and how each was checked. The usage is
+described in \code{README.md}, and the file conventions are collected in
+\code{docs/conventions.md}.
+
+The research started with a literature and code search. No open-source reader or
+writer for STENVI \code{.sei} files was found. The format goes back to the STENVI-1.0
+proposal of N\"olke \& Reimerdes~\cite{noelke2005}, and the current specification is
+IADC-23-03~\cite{iadc}. The only known converter to STENVI is NASA's ORDEM~3/MEM~3
+tool~\cite{deighton2023}, and its code is not public. That work also shows that the
+way binned size distributions are integrated changes risk results a lot, which is a
+reason to interpolate cumulative flux rather than assign whole bins. Everything here
+was therefore implemented from first principles. Established results were taken from
+the following sources:
+\begin{itemize}
+  \item exact spherical-rectangle areas and conservative remapping~\cite{taylor2024};
+  \item the monotone PCHIP interpolant~\cite{fritsch1980};
+  \item \"Opik's global focusing factor, used as a test for direction-dependent
+        focusing codes~\cite{opik1951,moorhead2020,moorhead2019};
+  \item MEM~3's flat-plate impact sum~\cite{moorhead2019};
+  \item HEALPix~\cite{gorski2005};
+  \item SPICE frame conventions~\cite{naif}.
+\end{itemize}
+
+\section{Data model (\code{sei\_io.py})}
+\code{read\_sei} reads the \code{DIST*} cards. For every axis
+$a\in\{\text{azi},\text{ele},\text{vel},\text{dia},\text{lat},\text{den}\}$ it sorts the
+bins by their edges, so the physical order does not depend on the line order. It then
+builds one dense six-dimensional array
+$F[i_\text{az},i_\text{el},i_v,i_d,i_\lambda,i_\rho]$. The largest test file has
+$72\times36\times20\times12\times1\times3 = 1.87\times10^6$ cells (15\,MB).
+
+The \code{DISTSET} rows are parsed in one vectorised step: tokenise, map the 1-based
+ids to positions with a look-up table, then \code{np.add.at}. Rows that are not in the
+file stay zero, as the specification requires~\cite{iadc}. Fortran \code{D} exponents
+are accepted. Two common faults are tolerated: an uncommented separator line, and a
+model name written without its \code{MODNAME} card.
+
+$F$ is the bin-integrated cross-sectional flux in 1/(m$^2$\,yr)~\cite{iadc}.
+\code{write\_sei} uses the helpers of \code{sei\_formatfix.py}. For \code{DIST*} edges,
+\code{border\_digits} keeps the classic 3-digit layout when both borders are exact with 3
+significant digits, and otherwise uses up to 7. The 3-digit layout alone would corrupt
+grids such as $2.5^\circ$ ($-177.5\to-0.178\mathrm{E}{+}03$) and IMEM2 borders such as
+$1.582\times10^{-4}$. \code{normalize\_line} uses the same rule, so \code{sei\_formatfix}
+and \code{zero\_mass} no longer truncate such borders; standard files are reformatted
+exactly as before. The flux keeps the standard 5-digit \code{0.dddddE$\pm$xx} format, and
+only rows with $F>0$ are written.
+
+Every processing step appends a line to \code{SeiData.history}. These lines go into the
+header as \code{\#} comments (default), into a \code{.history.txt} sidecar
+(\code{history="sidecar"}), or nowhere (\code{False}), in case a downstream reader
+rejects extra comments.
+
+\textit{Checks:}
+\begin{itemize}
+  \item a read--write--read round trip reproduces the edges to $10^{-7}$ and the flux to
+  the 5-digit print limit ($5\times10^{-5}$), both for synthetic odd grids and for the
+  IMEM2 files;
+  \item running \code{sei\_formatfix} on a \code{write\_sei} output is byte-identical
+  (a no-op);
+  \item a 2.5$^\circ$ grid keeps its borders through \code{zero\_mass}.
+\end{itemize}
+
+\section{Differential representation (\code{flux.differential})}
+The bin-average differential flux is
+\begin{equation}
+  f_b = \frac{F_b}{\Omega_{\text{cell}}\,\Delta v\,\Delta\log_{10}d\,\Delta\rho},\qquad
+  \Omega_{\text{cell}} = \Delta\text{az}\,[\text{rad}]\,(\sin e_{hi}-\sin e_{lo}).
+\end{equation}
+Any subset of axes can be chosen, and the diameter measure can be per metre instead of
+per decade. Zero-width bins (point masses) give NaN rather than infinity. A test
+checks that multiplying $f_b$ by the measures returns $F_b$ to $10^{-12}$.
+
+\section{Inside-bin models, integration and re-binning (\code{flux.py})}
+\subsection{Cumulative distribution}
+Take one axis with contiguous edges $x_0<\dots<x_n$, written in an interpolation
+coordinate $\xi(x)$: $\xi=x$, $\xi=\log_{10}d$ for diameter, or $\xi=\sin e$ for
+elevation, which is uniform in solid angle. The cumulative flux at the edges is
+$C_k=\sum_{j<k}F_j$. Two models give $C(\xi)$ between the edges:
+\begin{description}
+  \item[uniform] linear interpolation of $C$, i.e.\ flux uniform in $\xi$ inside a bin;
+  \item[pchip] the Fritsch--Carlson monotone piecewise-cubic Hermite interpolant of
+  $(\xi_k, C_k)$~\cite{fritsch1980} (\code{scipy.interpolate.PchipInterpolator}).
+  $C$ is non-decreasing, so the PCHIP derivatives are $\ge 0$ and the implied density
+  is never negative. $C$ passes through every $C_k$, so integrating over whole bins
+  returns the original $F_b$ exactly.
+\end{description}
+The interpolation runs along one axis for every combination of the other five indices
+at once (\code{axis=} argument). The joint distribution of the other axes is therefore
+kept, cell by cell. Zero-width bins, gaps and overlaps always fall back to the uniform
+model; a point mass is a step in $C$.
+
+\subsection{Integration between arbitrary limits}
+For limits $[a,b)$, bin $j$ contributes
+$C(\min(b,x_{j+1})) - C(\max(a,x_j))$. \code{select\_range} returns a new
+\code{SeiData} holding only this part. Limits on several axes are applied one after
+the other, so the result is the product of per-axis fractions inside each cell, which
+again keeps the joint distribution. \code{integrate} returns its total, and
+\code{integrate\_with\_error} returns both the PCHIP and uniform values with their
+difference as an interpolation uncertainty.
+
+Limits outside the data range raise an error by default. With
+\code{outside="clip"} they are clipped and the clip is recorded in the history, so
+there is never silent extrapolation.
+
+\subsection{Re-binning}
+For new edges $y_0<\dots<y_m$, \code{rebin\_axis} sets $F'_j=C(y_{j+1})-C(y_j)$. The
+total is conserved exactly whenever the new range contains the old one.
+
+\subsection{Choosing the default}
+The README asked for PCHIP to be compared with a simple baseline before choosing a
+default. The 5$^\circ$ IMEM2 file was coarsened by a factor of two, refined back with
+each model, and compared with the original (L1 error / total):
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+axis & uniform & PCHIP\\
+\midrule
+angle (10$^\circ\to5^\circ$, separable in az and $\sin e$) & 7.1\,\% & 4.4\,\%\\
+velocity (8 $\to$ 4 km/s) & 25.5\,\% & 14.8\,\%\\
+diameter (irregular log bins) & 36.5\,\% & 38.2\,\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+With \code{method=None}, PCHIP is therefore the default for azimuth, elevation and
+velocity, and uniform for diameter, latitude and density. Latitude and density have
+too few bins for a cubic. The PCHIP azimuth interpolant is not periodic: it uses
+one-sided slopes at $\pm180^\circ$.
+
+\subsection{Mass}
+A spherical particle has mass $m=\rho\,\pi d^3/6$ (with $d$ in cm and $\rho$ in
+g/cm$^3$). For a $(d,\rho)$ bin, \code{mass\_fraction} assumes $\log d$ uniform and
+$\rho$ uniform. For each density, the threshold diameter is
+$d_\star(\rho)=(6m/\pi\rho)^{1/3}$, and the fraction in $\log d$ is exact. The result
+is integrated over $\rho$ with 64-point Gauss--Legendre. Tests check that bins entirely
+above or below the threshold give 1 or 0, that complementary cuts add to 1 to
+$10^{-12}$, and that a cut at $m=0$ keeps everything.
+
+\section{Angular grids (\code{grids.py})}
+\subsection{Geometry}
+For a cell $[\alpha_0,\alpha_1]\times[e_0,e_1]$ the solid angle is exact:
+$\Omega=(\alpha_1-\alpha_0)(\sin e_1-\sin e_0)$. Two such cells overlap in a region
+that is again a spherical rectangle, so the overlap is \emph{separable}:
+\begin{equation}
+  \Omega_{s\cap d}= \ell_{360}\big([\alpha^s_0,\alpha^s_1],[\alpha^d_0,\alpha^d_1]\big)\cdot
+  \ell\big([\sin e^s_0,\sin e^s_1],[\sin e^d_0,\sin e^d_1]\big).
+\end{equation}
+Here $\ell$ is the length of an interval intersection, and $\ell_{360}$ also tries the
+destination shifted by $0,\pm360^\circ$, which handles azimuth wrap-around. This is
+exact, including at the poles. General polygon tools (ESMF, spherical-geometry) treat
+cell edges as great circles, so they misstate the area of lines of constant
+elevation~\cite{taylor2024}; the separable form avoids this.
+
+\subsection{Grid types}
+\begin{itemize}
+  \item \code{RectGrid}: a product of azimuth and elevation edges, which is what a
+  \code{.sei} file stores. Cells are ordered azimuth-major, matching \code{flux[i\_az, i\_el]}.
+  \item \code{IglooGrid}: elevation rings, each with its own number $n_r$ of equal
+  azimuth cells. \code{equal\_area(step)} uses rings of height \code{step} and
+  $n_r=\mathrm{round}(2\pi\Delta\sin e/\text{step}^2)$, so every cell has roughly the
+  area of an equatorial step$\times$step cell. Its cells are az/el rectangles, so its
+  geometry is exact. NASA MEM~3 writes this kind of ``igloo'' output~\cite{moorhead2019}.
+  \item \code{HealpixGrid}: HEALPix~\cite{gorski2005} through the optional package
+  \code{astropy-healpix}. \code{healpy} has no Windows wheels; \code{astropy-healpix} 1.0.3
+  was used with NumPy~1.26. Pixels are equal-area but curvilinear. Its quadrature uses
+  the $n^2$ nested children at \code{nside}$\times n$, which are exact equal-area
+  sub-pixels.
+\end{itemize}
+Igloo and HEALPix are separate grid classes, not interchangeable names.
+
+\subsection{Re-binning (\code{rebin\_angular})}
+The overlap matrix is $W_{sd}=\Omega_{s\cap d}/\Omega_s$, the fraction of source cell
+$s$ inside destination cell $d$. With flux assumed uniform per steradian inside each
+source cell, $F'_d=\sum_s W_{sd}F_s$. This is applied as one matrix product to all
+velocity, diameter, latitude and density slices at once. Each row of $W$ sums to 1
+when the destination covers the source sky, so the total is conserved to round-off.
+The fraction falling outside the destination is recorded in the history.
+
+When the destination is not rectangular (HEALPix), $W$ is computed by quadrature
+(\S\ref{sec:quad}), with the error estimate $\max|W_n-W_{n/2}|$. Choosing
+\code{method="pchip"} (rectangular grids only) applies the PCHIP-CDF re-binning along
+azimuth and then along $\sin e$.
+
+\textit{Checks:} coarsening the 5$^\circ$ file onto the 10$^\circ$ grid reproduces the
+independent 10$^\circ$ IMEM2 file to $2\times10^{-5}$ (the print limit), and the total
+to $10^{-13}$. Re-binning onto igloo and HEALPix conserves the total to $10^{-12}$. An
+isotropic input gives equal HEALPix pixels to within 3\,\%; the remainder is
+quadrature at the curved edges.
+
+\subsection{Integration versus sampling}\label{sec:quad}
+A source cell can be split into destinations in two numerical ways (used for
+rotations, HEALPix and convention changes):
+\begin{itemize}
+  \item \emph{integration}: $n\times n$ equal-area sub-cells, with mid-points uniform
+  in azimuth and $\sin e$;
+  \item \emph{sampling}: $N$ uniformly random directions per cell.
+\end{itemize}
+Each point is mapped and located in the destination grid. For rect$\to$igloo the exact
+$W$ is known, so both can be measured against it (maximum error in any entry):
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+points per cell & 16 & 256 & 4096\\
+\midrule
+quadrature ($n^2$) & 0.118 & 0.033 & ---\\
+Monte Carlo & 0.368 & 0.088 & 0.023\\
+\bottomrule
+\end{tabular}
+\end{center}
+Quadrature converges as $O(1/n)$: only boundary cells err, by at most one sub-cell
+strip. Monte Carlo converges as $O(N^{-1/2})$. For equal cost, quadrature is about
+2.7$\times$ more accurate at 256 points, so it is the default (\code{transfer\_matrix(method=...)}).
+Both conserve the total exactly, because every point lands in exactly one cell.
+
+\section{Directional selection (\code{selection.py})}
+\textbf{Box.} An azimuth range from $a_0$ counter-clockwise to $a_1$ has width
+$(a_1-a_0)\bmod 360$, or $360^\circ$ for the full circle; for example $(170,-170)$ is a
+$20^\circ$ band across $\pm180^\circ$. The cell fraction is the exact separable overlap
+divided by $\Omega_{\text{cell}}$, so bins cut by the boundary contribute their exact
+partial solid angle.
+
+\textbf{Cone.} A direction lies inside the cone when $\uv\cdot\hat c\ge\cos\theta$.
+The test is done on unit vectors, so poles and wrap-around need no special case. A cell
+is refined with $n\times n$ (default 64) equal-area points when either of the
+following holds:
+\begin{itemize}
+  \item $|\angle(\hat c,\text{centre})-\theta|$ is at most the angular radius of the
+  cell (the maximum distance from its centre to its corners and edge mid-points);
+  \item a coarse $8\times8$ pass gives a fraction strictly between 0 and 1.
+\end{itemize}
+Other cells are fully inside (1) or outside (0). The error estimate is the largest
+change in any cell fraction when $n$ is halved.
+
+\textbf{Combination.} \code{select} multiplies the direction weights into the
+azimuth/elevation axes, then applies the property limits of \code{flux.select\_range}
+and the mass cut.
+
+\textit{Checks:} isotropic flux gives $(1-\cos\theta)/2$ of the total to within
+$2\times10^{-3}$. This was tested for 24 combinations: centres on the equator, on both
+poles and across $\pm180^\circ$, with $\theta=5^\circ,30^\circ,90^\circ,150^\circ$. A
+box across the wrap and a box halving cells are exact.
+
+\section{Apertures, sampling and counts (\code{sampling.py})}
+A cross-sectional flux $F_b$ from radiant $\uv$ gives, on a surface element with
+outward normal $\hat n$, the rate $F_b\,A\max(0,\hat n\cdot\uv)$. On a sphere the rate
+is $F_b\pi R^2$ from every direction. Counts follow
+\begin{equation}
+  N = T\sum_b F_b\,\langle A_\perp\rangle_b ,
+\end{equation}
+which is MEM~3's flat-plate formula~\cite{moorhead2019}. Here
+$\langle A_\perp\rangle_b$ is the projected area averaged over cell $b$ with $16^2$
+equal-area points, and $T$ is in years, by default from \code{MISSBEGIN}/\code{MISSEND}.
+
+\textbf{Particles.} \code{sample\_particles} draws bins from a multinomial with weights
+$F_b$. Inside a bin it samples uniform azimuth, uniform $\sin e$, uniform speed,
+log-uniform diameter and uniform density, which is the same model as \code{uniform}.
+Each sample carries the weight $F_\text{tot}/N$.
+
+\textbf{Impacts.} Candidate bins are drawn with weight $F_b$, among bins the aperture
+can see. A uniform direction in the bin is accepted with probability
+$A_\perp(\uv)/A_{\max}$, so the accepted density is exactly
+$\propto F_bA_\perp(\uv)/\Omega_b$. A first version weighted the bins by
+$\langle A_\perp\rangle_b$ \emph{and} rejected, which counted the cosine twice; the
+cosine-law test below caught this. Impact positions are uniform on the plate (rectangle
+or disk). On a sphere, a point uniform on the disk facing the radiant is projected onto
+the surface. \code{poisson\_realisation} draws one mission with
+$K\sim\mathrm{Poisson}(N)$.
+
+\textit{Checks:}
+\begin{itemize}
+  \item isotropic flux on a one-sided plate gives $FA/4$ (to $10^{-3}$), on a two-sided
+  plate $FA/2$, and on a sphere $F\pi R^2$ exactly;
+  \item sampled impacts have $\langle\cos\rangle=2/3$ (to 0.01), the value for cosine
+  weighting over a hemisphere;
+  \item histograms of the samples converge to the grid as $N^{-1/2}$.
+\end{itemize}
+
+\section{Frames and rotation (\code{frames.py}, \code{spice.py})}
+\subsection{Conventions}
+Internally $\uv=(\cos e\cos\alpha,\cos e\sin\alpha,\sin e)$ in a right-handed frame,
+and matrices act on components: $\uv'=R\uv$, as in SPICE \code{pxform}.
+\code{AngularConvention} records how a file relates to this convention:
+\begin{itemize}
+  \item the azimuth offset;
+  \item the azimuth sense (a value of $-1$ is a reflection);
+  \item elevation or colatitude;
+  \item radiant or travel direction (the latter gives $-\uv$).
+\end{itemize}
+\code{convert\_convention} applies the change as a mapping of directions, so a
+handedness change is explicit. \code{check\_rotation} requires $RR^T=I$ and refuses
+$\det R=-1$ unless \code{allow\_improper=True}.
+
+\subsection{Matrices}
+\code{rot\_x/y/z} are passive rotations. Equatorial J2000 to ecliptic J2000 is
+$R_x(\varepsilon)$ with $\varepsilon=84381.448''$, the value SPICE uses for
+\code{ECLIPJ2000}. It matches \code{spiceypy.pxform("J2000","ECLIPJ2000",0)} to
+$10^{-12}$, and sends the celestial pole to ecliptic latitude $90^\circ-\varepsilon$ at
+longitude $90^\circ$.
+
+Named frames are kept in a registry. An unknown or local frame raises an error that
+asks for state information. Local frames can be built with:
+\begin{itemize}
+  \item \code{frame\_from\_vectors}, a two-vector frame like SPICE TWOVEC (for example
+  $x$ towards the Sun and $z$ to the ecliptic pole);
+  \item \code{lvlh\_matrix}, from position and velocity;
+  \item \code{spice.frame\_matrix}, any SPICE frame at any epoch, given kernels.
+\end{itemize}
+The SPICE path was tested with the NAIF LSK (\code{naif0012.tls}) and PCK
+(\code{pck00011.tpc}). A UTC epoch is converted with \code{str2et}. The
+J2000$\to$\code{IAU\_EARTH} matrix is a proper rotation whose pole is within
+$1^\circ$ of J2000 $z$, and it repeats after one sidereal day. \code{sun\_direction}
+needs an SPK kernel and has not been run.
+
+STENVI has no frame card, so \code{SeiData} carries no frame label: \code{rotate} cannot
+check that the source frame is the one the user names. The assumed FROM$\to$TO is
+written to the history.
+
+\subsection{Rotated re-binning}
+\code{rotate} builds $T_{sd}$ by quadrature: each source cell is split into $n^2$
+equal-area points, the points are rotated, and each is located in the destination
+grid. Then $F'=T^TF$ for all non-angular slices at once. A different matrix can be
+given for each LAT bin. Every point lands in exactly one destination cell, so the total
+is conserved to machine precision ($2\times10^{-16}$) for any proper rotation, with no
+masking or clipping. The redistribution error estimate is
+$\sum|T_n^TF-T_{n/2}^TF|/F_\text{tot}$, which is pessimistic.
+
+\textit{Checks:}
+\begin{itemize}
+  \item the identity is exact;
+  \item a $z$-rotation by one bin width equals \code{np.roll} exactly;
+  \item a clockwise azimuth convention reverses the azimuth bins exactly;
+  \item radiant$\leftrightarrow$travel is the antipodal map (roll by $180^\circ$ and flip elevation);
+  \item rotating EQJ2000$\to$ECLJ2000 and back on the 10$^\circ$ file gives an L1 change of
+  3.5\,\%. This comes from re-binning twice onto coarse cells, not from any loss.
+\end{itemize}
+
+\section{Gravitational focusing and shielding (\code{gravity\_focus.py})}
+\subsection{Liouville mapping}
+Along a trajectory in a static potential, the phase-space density $f$ is conserved. The
+cross-sectional flux per unit speed and solid angle is $\phi=f v^3$, since
+$\mathrm{d}N/(\mathrm{d}A\,\mathrm{d}t)=f\,v\,\mathrm{d}^3v=f v^3\,\mathrm{d}v\,\mathrm{d}\Omega$.
+A particle seen at position $\boldsymbol r$ with speed $v$ has speed at infinity
+$v_\infty^2=v^2-v_\text{esc}^2(r)$, with $v_\text{esc}^2=2GM/r$. Hence
+\begin{equation}
+  \phi_\text{loc}(v,\Omega)=\phi_\infty(v_\infty,\Omega_\infty)\,\left(\frac{v}{v_\infty}\right)^3 .
+\end{equation}
+Integrating an isotropic source over all local directions, and using
+$v\,\mathrm{d}v=v_\infty\mathrm{d}v_\infty$, gives the \"Opik factor
+$1+v_\text{esc}^2/v_\infty^2$~\cite{opik1951}. NASA uses this ``\"Opik test'' to check
+MEM~3's direction-dependent focusing~\cite{moorhead2020}, which is based on the equations
+of Staubach, Gr\"un \& Jehn~\cite{staubach1997}. Moorhead et al. also warn that
+direction-dependent density enhancements must not be used as flux factors without the
+extra speed factor. The $(v/v_\infty)^3$ above contains that factor automatically.
+
+\subsection{Inside a speed bin}
+Taking $\phi$ uniform in $v_\infty$ inside a bin would make the bin-averaged focusing
+diverge for the first bin ($v_{lo}=0$): $1+v_\text{esc}^2/(v_{lo}v_{hi})$. The toolkit
+instead assumes constant $f$ inside each source bin, so $\phi\propto v_\infty^3$. The
+average is then finite:
+\begin{equation}
+  \langle\zeta\rangle_\text{bin}=\frac{\int_{v_{lo}}^{v_{hi}} (w^2+v_\text{esc}^2)w\,\mathrm{d}w}{\int_{v_{lo}}^{v_{hi}} w^3\,\mathrm{d}w}
+  =1+\frac{2v_\text{esc}^2}{v_{lo}^2+v_{hi}^2}.
+\end{equation}
+Both forms are available in \code{bin\_focus\_factor}.
+
+\subsection{Back-tracing the hyperbola}
+For a local state $(\boldsymbol r,\boldsymbol v)$, where $\boldsymbol v=-v\uv$ and
+$\uv$ is the radiant, define $\boldsymbol h=\boldsymbol r\times\boldsymbol v$ and the
+eccentricity vector $\boldsymbol e=(\boldsymbol v\times\boldsymbol h)/GM-\hat{\boldsymbol r}$,
+with $e=|\boldsymbol e|>1$. Let $\hat p=\boldsymbol e/e$ and $\hat q=\hat h\times\hat p$.
+The incoming branch is the limit $\nu\to-\nu_\infty$, where $\cos\nu_\infty=-1/e$.
+From the perifocal velocity $\propto(-\sin\nu,\,e+\cos\nu)$, the travel direction at
+infinity is
+\begin{equation}
+  \hat t_\infty=\frac{\hat p+\sqrt{e^2-1}\,\hat q}{e},
+\end{equation}
+which tends to $\hat v$ as $GM\to0$. A test checks this at perigee against the analytic
+$e=r_pv_p^2/GM-1$.
+
+\textbf{Shielding.} A particle that has already passed perigee
+($\boldsymbol r\cdot\boldsymbol v>0$) with perigee distance $q=h^2/(GM(1+e))$ below the
+blocking radius $R$ would have come through the planet, so it is removed. Radial
+trajectories and $GM=0$ (where $q$ is the impact parameter $h/v$) are handled as
+special cases. The default is $R=6471$\,km, MEM~3's Earth value including 100\,km of
+atmosphere~\cite{moorhead2019}.
+
+\subsection{The focusing matrix}
+\code{phase\_space\_operator} builds a sparse matrix $M$ from (destination cell,
+speed bin) to (source cell, speed bin):
+\begin{equation}
+  M_{(d,j),(s,k)}=\sum_{\text{nodes}\to(s,k)}\frac{w_\Omega\,w_v\,v^3}{\Omega_s\,(v_{k,hi}^4-v_{k,lo}^4)/4}.
+\end{equation}
+The terms are as follows:
+\begin{itemize}
+  \item $w_\Omega$ comes from the equal-area angular quadrature of destination cell $d$;
+  \item $w_v$ comes from Gauss--Legendre in local speed inside bin $j$;
+  \item the denominator is the constant-$f$ normalisation of the source bin.
+\end{itemize}
+The local speeds $\sqrt{v_k^2+v_\text{esc}^2}$ of the source edges do not depend on
+direction, so they are inserted as break points. The speed quadrature then never
+straddles a jump. Thanks to this, the \"Opik test is reproduced to $5\times10^{-16}$.
+The top destination edge is raised to $\sqrt{v_{\max}^2+v_\text{esc}^2}$ so no focused
+flux leaves the grid. The same engine with $\boldsymbol s=\boldsymbol w+\boldsymbol V$
+performs a Galilean change of observer (\code{galilean\_shift}), for example between
+planet-relative and spacecraft-relative velocities.
+
+\textit{Checks:}
+\begin{itemize}
+  \item isotropic input, a 20--24\,km/s bin, $r=6778$\,km, no blocking: total factor
+  1.241016 against the closed form 1.241016;
+  \item with $R=6471$\,km the shielded fraction matches the closed form: at local
+  speed $v$ the blocked cone has
+  $\sin\psi_c=(R/r)\sqrt{v_\infty^2+2GM/R}/v$; integrating over the bin with constant
+  $f$ agrees to $3\times10^{-3}$;
+  \item $GM=0$ gives the geometric factor $(1+\cos\eta)/2$, $\sin\eta=R/r$ (0.64885
+  against 0.64877), and without blocking the identity;
+  \item \emph{direction}, which the isotropic totals cannot see:
+  \begin{itemize}
+    \item with $GM=0$ and $R=6471$\,km, every cell more than $10^\circ$ inside the
+    nadir cone ($\eta=72.7^\circ$ around $-\hat r$) is exactly zero, and every cell
+    $10^\circ$ outside it is unchanged;
+    \item a beam with radiant $+y$ and $v_\infty=12$--16\,km/s, seen at $\boldsymbol r=+x$,
+    appears as the two images predicted by solving the hyperbola: the short path,
+    shifted about $11^\circ$ towards the zenith (peak at az $77.5^\circ$ instead of
+    $90^\circ$), and the long path that swings round the planet (az $\approx-169^\circ$).
+    With $R=6471$\,km the long path is shielded and the short path is unchanged;
+  \end{itemize}
+  \item an isotropic shell $[v_1,v_2]$ seen by an observer moving with $V<v_1$ has the
+  total factor $1+2V^2/(3(v_1^2+v_2^2))$, since $\langle|\boldsymbol s-\boldsymbol V|\rangle=s+V^2/3s$.
+  \code{galilean\_shift} matches it to $3\times10^{-3}$ (no speed break points here,
+  because the jumps depend on direction), and a zero shift is the identity.
+\end{itemize}
+Run time: the operator is built in chunks of $2\times10^6$ quadrature points. On the
+5$^\circ$ IMEM2 grid ($72\times36\times20$) \code{focus} takes 6.7\,s with a peak of
+0.9\,GB.
+
+\subsection{Limits of applicability}
+The input must be the \emph{unfocused} distribution in a non-rotating, planet-centred
+frame, with velocities relative to the planet at infinity. A \code{.sei} file is
+usually written for a spacecraft, so its speeds are relative to the spacecraft, and it
+may already include focusing and shielding (MEM~3 output does~\cite{moorhead2019}).
+Applying the module to such a file would count focusing twice; the docstrings and the
+CLI say so. \code{apply\_isotropic\_focusing} is the speed-only version: it applies the
+bin factor, shifts speeds and re-bins them, with optional geometric shielding. It is
+only appropriate for orbit-averaged use.
+
+\section{Validation summary}
+\code{python -m pytest tests} runs 74 tests (about 40\,s). One of them is the SPICE
+kernel test, which runs only when \code{STENVI\_SPICE\_KERNELS} is set; otherwise it is
+skipped. All 74 passed with the NAIF LSK and PCK.
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+test file & what it checks\\
+\midrule
+\code{test\_io.py} & round trip, format quirks, zero-filled rows, formatfix no-op, border digits, history switch\\
+\code{test\_grids.py} & $4\pi$, 5$^\circ\to$10$^\circ$ vs IMEM2, PCHIP vs uniform, igloo/HEALPix, quadrature vs MC\\
+\code{test\_flux.py} & whole-bin exactness, additivity, clip/error, joint distribution, mass\\
+\code{test\_selection.py} & cone $(1-\cos\theta)/2$ at poles/wrap, exact boxes, combined cuts\\
+\code{test\_sampling.py} & $FA/4$, $FA/2$, $F\pi R^2$, $\langle\cos\rangle=2/3$, $N^{-1/2}$ convergence\\
+\code{test\_frames.py} & identity, roll, round trip, obliquity, SPICE, improper refusal, conventions\\
+\code{test\_gravity.py} & \"Opik, shielding (total and nadir cone), two-path images, asymptote, Galilean\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Open items}
+\begin{itemize}
+  \item Neither IADC-23-03 nor the research settles three IMEM2 conventions: the
+  azimuth origin and sense, the elevation reference plane, and whether directions are
+  radiants or travel directions. The toolkit makes them explicit parameters
+  (\code{AngularConvention}), so they must be confirmed with the IMEM2 developers or
+  documentation. The README item stays open until then.
+  \item PCHIP was chosen from one data set and one refinement test. For irregular
+  diameter bins the uniform model was not worse.
+  \item Rotations use quadrature, not exact polygon intersection. The error is
+  estimated and becomes small with \code{n\_sub}, but it is not zero.
+\end{itemize}
+
+\begin{thebibliography}{99}
+\bibitem{iadc} IADC WG3, \emph{Standard Environment Interface (STENVI)}, IADC-23-03 Rev.~1.0, 2023 (in this repository).
+\bibitem{noelke2005} D.~N\"olke, H.-G.~Reimerdes, ``A standardized interface between orbital debris environment models and damage prediction tools'', 4th European Conf.\ on Space Debris, ESA SP-587, 2005. \url{https://conference.sdo.esoc.esa.int/proceedings/sdc4/paper/33/SDC4-paper33.pdf}
+\bibitem{deighton2023} Deighton (NASA JSC HVIT), ORDEM~3/MEM~3 to STENVI converter, 2nd Int.\ Orbital Debris Conf., 2023. \url{https://ntrs.nasa.gov/citations/20230014096}
+\bibitem{taylor2024} Taylor, Geosci.\ Model Dev.\ 17, 415 (2024) (area-corrected conservative remapping weights). \url{https://gmd.copernicus.org/articles/17/415/2024/}
+\bibitem{fritsch1980} F.~N.~Fritsch, R.~E.~Carlson, ``Monotone piecewise cubic interpolation'', SIAM J.\ Numer.\ Anal.\ 17, 238 (1980).
+\bibitem{opik1951} E.~J.~\"Opik, Proc.\ R.\ Irish Acad.\ 54A (1951); as cited for the global focusing factor in~\cite{moorhead2020}.
+\bibitem{moorhead2020} A.~V.~Moorhead et al., MNRAS (2020), gravitational focusing and the \"Opik test. \url{https://arxiv.org/abs/2003.05458}
+\bibitem{moorhead2019} A.~V.~Moorhead, A.~Kingery, S.~Ehlert, NASA Meteoroid Engineering Model~3 paper (2019/2020). \url{https://arxiv.org/abs/1909.05947}; MEM~3 user guide \url{https://fireballs.ndc.nasa.gov/mem/guide}
+\bibitem{staubach1997} P.~Staubach, E.~Gr\"un, R.~Jehn, Adv.\ Space Res.\ 19, 301--308 (1997); as cited by the MEM~3 documentation~\cite{moorhead2019}.
+\bibitem{gorski2005} K.~M.~G\'orski et al., ``HEALPix: a framework for high-resolution discretization and fast analysis of data distributed on the sphere'', ApJ 622, 759 (2005).
+\bibitem{naif} NASA NAIF, SPICE toolkit, frames and \code{pxform} documentation, \url{https://naif.jpl.nasa.gov}; spiceypy, \url{https://github.com/AndrewAnnex/SpiceyPy}.
+\end{thebibliography}
+\end{document}

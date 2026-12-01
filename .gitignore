@@ -1,2 +1,10 @@
 __pycache__/
 *.pyc
+
+# example outputs
+examples/out/
+# LaTeX build files
+docs/*.aux
+docs/*.log
+docs/*.toc
+docs/*.out
